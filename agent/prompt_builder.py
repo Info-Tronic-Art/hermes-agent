@@ -352,6 +352,20 @@ GOOGLE_MODEL_OPERATIONAL_GUIDANCE = (
 # message representation stays consistent ("system" everywhere).
 DEVELOPER_ROLE_MODELS = ("gpt-5", "codex")
 
+HARMONY_DISPATCHER_STUB = (
+    "## Harmony Dispatch\n"
+    "You do NOT write code. All technical work goes through Harmony.\n\n"
+    "| Command | Use |\n"
+    "|---------|-----|\n"
+    "| `harmony ask \"question\"` | Consult (architecture, feasibility) |\n"
+    "| `harmony task \"description\"` | Quick one-shot task |\n"
+    "| `harmony task --spec <path> --report <dir>` | Spec-driven with report |\n"
+    "| `harmony status` | System health |\n"
+    "| `harmony eod` | End-of-day review |\n\n"
+    "When intent is technical (code, builds, tests, assets, infrastructure), "
+    "dispatch to Harmony. Do not plan the implementation yourself."
+)
+
 PLATFORM_HINTS = {
     "whatsapp": (
         "You are on a text messaging communication platform, WhatsApp. "
@@ -1256,6 +1270,7 @@ def build_thin_system_prompt(
     session_id: str = "",
     pass_session_id: bool = False,
     provider: str = "",
+    include_dispatcher_proxy: bool = True,
 ) -> Optional[str]:
     """Assemble the thin boot system prompt (~2-5K tokens).
 
@@ -1282,6 +1297,10 @@ def build_thin_system_prompt(
         soul_content = soul_content.replace("{skill_names}", skills_list)
 
     prompt_parts = [soul_content]
+
+    # Harmony dispatcher proxy (thin boot only)
+    if include_dispatcher_proxy:
+        prompt_parts.append(HARMONY_DISPATCHER_STUB)
 
     # SHARED_STATE summary
     state_summary = load_shared_state_summary()

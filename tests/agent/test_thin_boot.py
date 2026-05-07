@@ -16,6 +16,7 @@ from agent.prompt_builder import (
     build_thin_system_prompt,
     load_shared_state_summary,
     load_soul_thin_md,
+    HARMONY_DISPATCHER_STUB,
 )
 
 
@@ -190,6 +191,57 @@ class TestThinBootPrompt:
         assert "other-skill" in result
         assert "{skill_names}" not in result
 
+    def test_thin_prompt_includes_harmony_dispatcher(self, tmp_path):
+        """Thin boot prompt includes the Harmony dispatcher stub."""
+        soul_thin = tmp_path / "SOUL-thin.md"
+        soul_thin.write_text("Identity\n\n{skill_names}")
+
+        with patch("agent.prompt_builder.get_hermes_home", return_value=tmp_path), \
+             patch("agent.prompt_builder.build_skills_system_prompt", return_value="Available skills: harmony"), \
+             patch("agent.prompt_builder.load_shared_state_summary", return_value=""), \
+             patch("agent.prompt_builder.build_environment_hints", return_value=""):
+            result = build_thin_system_prompt(model="test-model", platform="cli")
+
+        assert result is not None
+        assert "Harmony Dispatch" in result
+        assert "harmony ask" in result
+        assert "harmony task" in result
+
+    def test_thin_prompt_dispatcher_has_all_commands(self):
+        """HARMONY_DISPATCHER_STUB contains all five harmony commands."""
+        assert 'harmony ask' in HARMONY_DISPATCHER_STUB
+        assert 'harmony task' in HARMONY_DISPATCHER_STUB
+        assert 'harmony status' in HARMONY_DISPATCHER_STUB
+        assert 'harmony eod' in HARMONY_DISPATCHER_STUB
+        assert '--spec' in HARMONY_DISPATCHER_STUB
+
+    def test_thin_prompt_still_under_5k_with_dispatcher(self, tmp_path):
+        """Thin boot prompt with dispatcher stub stays under 5K estimated tokens."""
+        soul_thin = tmp_path / "SOUL-thin.md"
+        soul_thin.write_text(
+            "# Hermes — Lightweight Intent Router\n\n"
+            "You are Hermes in thin mode. Classify user intent and route work.\n\n"
+            "| Intent | Action |\n"
+            "|--------|--------|\n"
+            "| ROUTE_TO_HARMONY | Technical work — dispatch to Harmony |\n"
+            "| SCHEDULE | Create, modify, or check scheduled tasks |\n"
+            "| STATUS | Report on current task status |\n"
+            "| QUESTION | Answer questions using available context |\n"
+            "| CHAT | Casual conversation |\n"
+            "| ADMIN | System configuration, setup |\n\n"
+            "## Available Skills\n{skill_names}"
+        )
+
+        with patch("agent.prompt_builder.get_hermes_home", return_value=tmp_path), \
+             patch("agent.prompt_builder.build_skills_system_prompt", return_value="Available skills: git-helper, code-review, harmony"), \
+             patch("agent.prompt_builder.load_shared_state_summary", return_value=""), \
+             patch("agent.prompt_builder.build_environment_hints", return_value=""):
+            result = build_thin_system_prompt(model="test-model", platform="cli")
+
+        assert result is not None
+        estimated_tokens = len(result) / 4
+        assert estimated_tokens < 5000, f"Thin prompt is {estimated_tokens:.0f} estimated tokens (over 5K)"
+
     def test_thin_prompt_includes_metadata(self, tmp_path):
         """Thin prompt includes model name and timestamp."""
         soul_thin = tmp_path / "SOUL-thin.md"
@@ -204,6 +256,89 @@ class TestThinBootPrompt:
         assert result is not None
         assert "claude-sonnet-4" in result
         assert "Conversation started:" in result
+
+
+# =========================================================================
+# Dispatcher proxy toggle
+# =========================================================================
+
+
+class TestDispatcherProxy:
+    """Tests for the include_dispatcher_proxy parameter."""
+
+    def test_dispatcher_proxy_included_by_default(self, tmp_path):
+        """build_thin_system_prompt() includes the dispatcher stub by default."""
+        soul_thin = tmp_path / "SOUL-thin.md"
+        soul_thin.write_text("Identity\n\n{skill_names}")
+
+        with patch("agent.prompt_builder.get_hermes_home", return_value=tmp_path), \
+             patch("agent.prompt_builder.build_skills_system_prompt", return_value="Available skills: harmony"), \
+             patch("agent.prompt_builder.load_shared_state_summary", return_value=""), \
+             patch("agent.prompt_builder.build_environment_hints", return_value=""):
+            result = build_thin_system_prompt(model="test-model", platform="cli")
+
+        assert result is not None
+        assert "Harmony Dispatch" in result
+        assert "harmony ask" in result
+        assert "harmony task" in result
+
+    def test_dispatcher_proxy_excluded_when_disabled(self, tmp_path):
+        """build_thin_system_prompt(include_dispatcher_proxy=False) omits the stub."""
+        soul_thin = tmp_path / "SOUL-thin.md"
+        soul_thin.write_text("Identity\n\n{skill_names}")
+
+        with patch("agent.prompt_builder.get_hermes_home", return_value=tmp_path), \
+             patch("agent.prompt_builder.build_skills_system_prompt", return_value="Available skills: harmony"), \
+             patch("agent.prompt_builder.load_shared_state_summary", return_value=""), \
+             patch("agent.prompt_builder.build_environment_hints", return_value=""):
+            result = build_thin_system_prompt(
+                model="test-model", platform="cli",
+                include_dispatcher_proxy=False,
+            )
+
+        assert result is not None
+        assert "Harmony Dispatch" not in result
+        assert "harmony ask" not in result
+
+    def test_dispatcher_proxy_contains_key_commands(self):
+        """HARMONY_DISPATCHER_STUB contains harmony ask and harmony task commands."""
+        assert 'harmony ask "question"' in HARMONY_DISPATCHER_STUB
+        assert 'harmony task "description"' in HARMONY_DISPATCHER_STUB
+
+    def test_thin_prompt_still_under_5k_with_proxy(self, tmp_path):
+        """Thin boot prompt with proxy enabled stays under 5K estimated tokens."""
+        soul_thin = tmp_path / "SOUL-thin.md"
+        soul_thin.write_text(
+            "# Hermes — Lightweight Intent Router\n\n"
+            "You are Hermes in thin mode. Classify user intent and route work.\n\n"
+            "| Intent | Action |\n"
+            "|--------|--------|\n"
+            "| ROUTE_TO_HARMONY | Technical work — dispatch to Harmony |\n"
+            "| SCHEDULE | Create, modify, or check scheduled tasks |\n"
+            "| STATUS | Report on current task status |\n"
+            "| QUESTION | Answer questions using available context |\n"
+            "| CHAT | Casual conversation |\n"
+            "| ADMIN | System configuration, setup |\n\n"
+            "## Available Skills\n{skill_names}"
+        )
+
+        with patch("agent.prompt_builder.get_hermes_home", return_value=tmp_path), \
+             patch("agent.prompt_builder.build_skills_system_prompt", return_value="Available skills: git-helper, code-review, harmony"), \
+             patch("agent.prompt_builder.load_shared_state_summary", return_value=""), \
+             patch("agent.prompt_builder.build_environment_hints", return_value=""):
+            result = build_thin_system_prompt(
+                model="test-model", platform="cli",
+                include_dispatcher_proxy=True,
+            )
+
+        assert result is not None
+        estimated_tokens = len(result) / 4
+        assert estimated_tokens < 5000, f"Thin prompt is {estimated_tokens:.0f} estimated tokens (over 5K)"
+
+    def test_config_has_include_dispatcher_proxy(self):
+        """DEFAULT_CONFIG has include_dispatcher_proxy=True."""
+        from hermes_cli.config import DEFAULT_CONFIG
+        assert DEFAULT_CONFIG["agent"]["include_dispatcher_proxy"] is True
 
 
 # =========================================================================

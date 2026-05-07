@@ -486,6 +486,10 @@ DEFAULT_CONFIG = {
         # context exceeds this, signalling it may be doing work that belongs
         # to Harmony or Builder.
         "context_budget_warn": 50000,
+        # When True and boot_mode is "thin", a compact Harmony routing stub
+        # is included in the system prompt so Hermes can dispatch to Harmony
+        # without loading the full harmony skill.
+        "include_dispatcher_proxy": True,
     },
     
     "terminal": {

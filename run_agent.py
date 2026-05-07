@@ -5124,9 +5124,12 @@ class AIAgent:
         # Falls back to full boot if SOUL-thin.md is missing.
         try:
             from hermes_cli.config import load_config as _load_cfg
-            _boot_mode = _load_cfg().get("agent", {}).get("boot_mode", "full")
+            _cfg = _load_cfg()
+            _boot_mode = _cfg.get("agent", {}).get("boot_mode", "full")
+            _include_proxy = _cfg.get("agent", {}).get("include_dispatcher_proxy", True)
         except Exception:
             _boot_mode = "full"
+            _include_proxy = True
 
         if _boot_mode == "thin":
             _avail_toolsets = {
@@ -5144,6 +5147,7 @@ class AIAgent:
                 session_id=self.session_id or "",
                 pass_session_id=self.pass_session_id,
                 provider=self.provider or "",
+                include_dispatcher_proxy=_include_proxy,
             )
             if _thin is not None:
                 return _thin
