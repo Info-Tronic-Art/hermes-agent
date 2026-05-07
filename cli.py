@@ -9940,6 +9940,11 @@ class HermesCLI:
                 if _mrn:
                     agent_message = _mrn + "\n\n" + agent_message
                     self._pending_memory_refresh_note = None
+                    # Re-baseline shared context pulse so it does not
+                    # re-inject SHARED_STATE.md content that /refresh
+                    # or thin boot already included in this turn.
+                    if hasattr(self, '_shared_pulse'):
+                        self._shared_pulse.re_baseline()
                 # Shared context pulse — auto-detect SHARED_STATE.md changes.
                 _pulse = self._check_shared_context_pulse()
                 if _pulse:

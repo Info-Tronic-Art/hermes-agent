@@ -174,7 +174,7 @@ COMMAND_REGISTRY: list[CommandDef] = [
                aliases=("reload_mcp",)),
     CommandDef("reload-skills", "Re-scan ~/.hermes/skills/ for newly installed or removed skills",
                "Tools & Skills", aliases=("reload_skills",)),
-    CommandDef("refresh-memory", "Refresh memory, user profile, and shared state into the active session",
+    CommandDef("refresh-memory", "Refresh memory, user profile, and shared state (full: also reloads skills)",
                "Session", aliases=("refresh_memory", "refresh"),
                args_hint="[memory|state|full]",
                subcommands=("memory", "state", "full")),

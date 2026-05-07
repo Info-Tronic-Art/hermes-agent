@@ -14474,6 +14474,12 @@ class GatewayRunner:
                 _mrn = _pending_mem_notes.pop(session_key, None)
                 if _mrn:
                     message = _mrn + "\n\n" + message
+                    # Re-baseline shared context pulse so it does not
+                    # re-inject SHARED_STATE.md content that /refresh
+                    # or thin boot already included in this turn.
+                    _pulses = getattr(self, '_shared_context_pulses', {})
+                    if session_key and session_key in _pulses:
+                        _pulses[session_key].re_baseline()
 
             # Shared context pulse — auto-detect SHARED_STATE.md changes.
             _pulse_note = self._check_shared_context_pulse_gateway(session_key)
