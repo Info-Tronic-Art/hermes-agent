@@ -472,6 +472,20 @@ DEFAULT_CONFIG = {
         # only controls how inbound user images are presented.
         "image_input_mode": "auto",
         "disabled_toolsets": [],
+        "shared_context_pulse": False,
+        # Boot mode: "full" (default) loads the heavyweight system prompt at
+        # startup; "thin" boots with a minimal intent-router identity and
+        # defers memory, user profile, skills detail, and context files to
+        # post-first-message injection via the pending-note pattern.
+        "boot_mode": "full",
+        # When True, context files (AGENTS.md, .cursorrules, etc.) are not
+        # loaded at boot — they are injected post-classification instead.
+        # Only meaningful when boot_mode is "thin".
+        "defer_context_files": False,
+        # Token warning threshold for thin mode.  Hermes warns if total
+        # context exceeds this, signalling it may be doing work that belongs
+        # to Harmony or Builder.
+        "context_budget_warn": 50000,
     },
     
     "terminal": {
@@ -987,6 +1001,11 @@ DEFAULT_CONFIG = {
         # "hindsight", "holographic", "retaindb", "byterover".
         # Only ONE external provider is allowed at a time.
         "provider": "",
+        # When True, memory (MEMORY.md + USER.md) is not loaded into the
+        # system prompt at boot — it is injected on the first user message
+        # via the pending-note pattern.  Only meaningful when
+        # agent.boot_mode is "thin".
+        "defer_to_first_turn": False,
     },
 
     # Subagent delegation — override the provider:model used by delegate_task
@@ -1381,8 +1400,19 @@ DEFAULT_CONFIG = {
         "backup_keep": 5,
     },
 
+    # Multi-instance coordination — filesystem-based session registry,
+    # claim files for Harmony dispatch deduplication, and a pending write
+    # queue for shared files.  Lives under HERMES_HOME/coordination/.
+    "coordination": {
+        "enabled": True,              # Master switch for coordination
+        "session_dir": "coordination/sessions",   # Relative to HERMES_HOME
+        "claims_dir": "coordination/claims",
+        "pending_dir": "coordination/pending",
+        "stale_threshold_seconds": 3600,  # Sessions older than 1 hour without activity are stale
+    },
+
     # Config schema version - bump this when adding new required fields
-    "_config_version": 23,
+    "_config_version": 24,
 }
 
 # =============================================================================

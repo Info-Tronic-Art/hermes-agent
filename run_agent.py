@@ -149,7 +149,7 @@ from agent.model_metadata import (
 from agent.context_compressor import ContextCompressor
 from agent.subdirectory_hints import SubdirectoryHintTracker
 from agent.prompt_caching import apply_anthropic_cache_control
-from agent.prompt_builder import build_skills_system_prompt, build_context_files_prompt, build_environment_hints, load_soul_md, TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, GOOGLE_MODEL_OPERATIONAL_GUIDANCE, OPENAI_MODEL_EXECUTION_GUIDANCE
+from agent.prompt_builder import build_skills_system_prompt, build_context_files_prompt, build_environment_hints, load_soul_md, build_thin_system_prompt, TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, GOOGLE_MODEL_OPERATIONAL_GUIDANCE, OPENAI_MODEL_EXECUTION_GUIDANCE
 from agent.usage_pricing import estimate_usage_cost, normalize_usage
 from agent.codex_responses_adapter import (
     _derive_responses_function_call_id as _codex_derive_responses_function_call_id,
@@ -5114,11 +5114,41 @@ class AIAgent:
     def _build_system_prompt(self, system_message: str = None) -> str:
         """
         Assemble the full system prompt from all layers.
-        
+
         Called once per session (cached on self._cached_system_prompt) and only
         rebuilt after context compression events. This ensures the system prompt
         is stable across all turns in a session, maximizing prefix cache hits.
         """
+        # ── Thin boot branch ──────────────────────────────────────────────
+        # When boot_mode is "thin", build a minimal intent-router prompt.
+        # Falls back to full boot if SOUL-thin.md is missing.
+        try:
+            from hermes_cli.config import load_config as _load_cfg
+            _boot_mode = _load_cfg().get("agent", {}).get("boot_mode", "full")
+        except Exception:
+            _boot_mode = "full"
+
+        if _boot_mode == "thin":
+            _avail_toolsets = {
+                toolset
+                for toolset in (
+                    get_toolset_for_tool(tool_name) for tool_name in self.valid_tool_names
+                )
+                if toolset
+            } if self.valid_tool_names else None
+            _thin = build_thin_system_prompt(
+                available_tools=self.valid_tool_names,
+                available_toolsets=_avail_toolsets,
+                model=self.model or "",
+                platform=self.platform or "",
+                session_id=self.session_id or "",
+                pass_session_id=self.pass_session_id,
+                provider=self.provider or "",
+            )
+            if _thin is not None:
+                return _thin
+
+        # ── Full boot (default) ───────────────────────────────────────────
         # Layers (in order):
         #   1. Agent identity — SOUL.md when available, else DEFAULT_AGENT_IDENTITY
         #   2. User / gateway system prompt (if provided)

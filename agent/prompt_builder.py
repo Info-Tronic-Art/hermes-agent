@@ -718,6 +718,7 @@ def _skill_should_show(
 def build_skills_system_prompt(
     available_tools: "set[str] | None" = None,
     available_toolsets: "set[str] | None" = None,
+    names_only: bool = False,
 ) -> str:
     """Build a compact skill index for the system prompt.
 
@@ -891,6 +892,13 @@ def build_skills_system_prompt(
 
     if not skills_by_category:
         result = ""
+    elif names_only:
+        # Thin boot: return a flat comma-separated list of skill names
+        all_names: set[str] = set()
+        for cat_skills in skills_by_category.values():
+            for name, _desc in cat_skills:
+                all_names.add(name)
+        result = f"Available skills: {', '.join(sorted(all_names))}"
     else:
         index_lines = []
         for category in sorted(skills_by_category.keys()):
@@ -1184,3 +1192,122 @@ def build_context_files_prompt(cwd: Optional[str] = None, skip_soul: bool = Fals
     if not sections:
         return ""
     return "# Project Context\n\nThe following project context files have been loaded and should be followed:\n\n" + "\n".join(sections)
+
+
+# =========================================================================
+# Thin boot prompt assembly
+# =========================================================================
+
+
+def load_shared_state_summary(shared_state_path: str = None) -> str:
+    """Load a brief summary of SHARED_STATE for thin boot.
+
+    Reads ``~/Vaults/Company_HQ/SHARED_STATE.md``, extracts the Active Tasks
+    and Blocked Items sections, and truncates to 500 characters.  Returns an
+    empty string when the file is missing or has no relevant sections.
+    """
+    path = shared_state_path or os.path.expanduser("~/Vaults/Company_HQ/SHARED_STATE.md")
+    try:
+        content = Path(path).read_text(encoding="utf-8")
+    except (FileNotFoundError, OSError):
+        return ""
+
+    # Extract Active Tasks and Blocked Items sections
+    sections = []
+    for heading in ("## Active Tasks", "## Blocked Items"):
+        start = content.find(heading)
+        if start >= 0:
+            # Find the next ## heading after the current one
+            end = content.find("\n## ", start + len(heading))
+            section = content[start:end] if end > 0 else content[start:]
+            sections.append(section.strip())
+
+    summary = "\n\n".join(sections)
+    if len(summary) > 500:
+        summary = summary[:497] + "..."
+
+    return f"\n## Current State\n{summary}" if summary else ""
+
+
+def load_soul_thin_md() -> Optional[str]:
+    """Load SOUL-thin.md from HERMES_HOME and return its content, or None.
+
+    Used as the agent identity in thin boot mode.  Falls back to ``None``
+    so the caller can gracefully degrade to full boot.
+    """
+    soul_thin_path = get_hermes_home() / "SOUL-thin.md"
+    if not soul_thin_path.exists():
+        return None
+    try:
+        content = soul_thin_path.read_text(encoding="utf-8").strip()
+        if not content:
+            return None
+        return content
+    except Exception as e:
+        logger.debug("Could not read SOUL-thin.md from %s: %s", soul_thin_path, e)
+        return None
+
+
+def build_thin_system_prompt(
+    available_tools: "set[str] | None" = None,
+    available_toolsets: "set[str] | None" = None,
+    model: str = "",
+    platform: str = "",
+    session_id: str = "",
+    pass_session_id: bool = False,
+    provider: str = "",
+) -> Optional[str]:
+    """Assemble the thin boot system prompt (~2-5K tokens).
+
+    Returns ``None`` if SOUL-thin.md is missing, signalling the caller to
+    fall back to the full boot path.
+
+    Layers:
+      1. SOUL-thin.md identity (with skill names interpolated)
+      2. SHARED_STATE summary (active tasks + blocked items, <=500 chars)
+      3. Metadata (timestamp, model, platform)
+    """
+    soul_content = load_soul_thin_md()
+    if soul_content is None:
+        return None
+
+    # Get skill names in compact form
+    skills_list = build_skills_system_prompt(
+        available_tools=available_tools,
+        available_toolsets=available_toolsets,
+        names_only=True,
+    )
+    # Replace the {skill_names} placeholder in SOUL-thin.md
+    if "{skill_names}" in soul_content:
+        soul_content = soul_content.replace("{skill_names}", skills_list)
+
+    prompt_parts = [soul_content]
+
+    # SHARED_STATE summary
+    state_summary = load_shared_state_summary()
+    if state_summary:
+        prompt_parts.append(state_summary)
+
+    # Metadata
+    from hermes_time import now as _hermes_now
+    now = _hermes_now()
+    timestamp_line = f"Conversation started: {now.strftime('%A, %B %d, %Y %I:%M %p')}"
+    if pass_session_id and session_id:
+        timestamp_line += f"\nSession ID: {session_id}"
+    if model:
+        timestamp_line += f"\nModel: {model}"
+    if provider:
+        timestamp_line += f"\nProvider: {provider}"
+    prompt_parts.append(timestamp_line)
+
+    # Environment hints
+    _env_hints = build_environment_hints()
+    if _env_hints:
+        prompt_parts.append(_env_hints)
+
+    # Platform hint
+    platform_key = (platform or "").lower().strip()
+    if platform_key in PLATFORM_HINTS:
+        prompt_parts.append(PLATFORM_HINTS[platform_key])
+
+    return "\n\n".join(p.strip() for p in prompt_parts if p.strip())
