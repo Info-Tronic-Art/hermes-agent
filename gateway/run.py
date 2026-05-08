@@ -1232,6 +1232,35 @@ class GatewayRunner:
         except Exception as exc:
             logger.debug("checkpoint auto-maintenance skipped: %s", exc)
 
+        # Multi-instance coordination: register this gateway session
+        self._coord_session_registry = None
+        self._coord_session_file = None
+        try:
+            from hermes_cli.config import load_config as _load_coord_config
+            _coord_cfg = (_load_coord_config().get("coordination") or {})
+            if _coord_cfg.get("enabled", True):
+                from hermes_cli.coordination import SessionRegistry
+                _sessions_dir = os.path.join(
+                    str(_hermes_home),
+                    _coord_cfg.get("session_dir", "coordination/sessions"),
+                )
+                self._coord_session_registry = SessionRegistry(_sessions_dir)
+                # Determine platform from configured adapters
+                _gw_platform = "gateway"
+                if hasattr(self.config, "platforms"):
+                    _platform_names = [
+                        p.value for p, pc in self.config.platforms.items()
+                        if pc.enabled
+                    ]
+                    if _platform_names:
+                        _gw_platform = _platform_names[0]
+                self._coord_session_file = self._coord_session_registry.register(
+                    platform=_gw_platform,
+                    hermes_home=str(_hermes_home),
+                )
+        except Exception as exc:
+            logger.debug("Coordination session registration failed: %s", exc)
+
         # DM pairing store for code-based user authorization
         from gateway.pairing import PairingStore
         self.pairing_store = PairingStore()
@@ -4392,6 +4421,14 @@ class GatewayRunner:
             remove_pid_file()
             release_gateway_runtime_lock()
 
+            # Deregister coordination session
+            if getattr(self, "_coord_session_registry", None) and getattr(self, "_coord_session_file", None):
+                try:
+                    self._coord_session_registry.deregister(self._coord_session_file)
+                    self._coord_session_file = None
+                except Exception as _e:
+                    logger.debug("Coordination session deregister error: %s", _e)
+
             # Write a clean-shutdown marker so the next startup knows this
             # wasn't a crash.  suspend_recently_active() only needs to run
             # after unexpected exits.  However, if the drain timed out and
@@ -5669,6 +5706,9 @@ class GatewayRunner:
 
         if canonical == "reload-skills":
             return await self._handle_reload_skills_command(event)
+
+        if canonical == "refresh-memory":
+            return await self._handle_refresh_memory_command(event)
 
         if canonical == "approve":
             return await self._handle_approve_command(event)
@@ -11086,6 +11126,215 @@ class GatewayRunner:
             logger.warning("Skills reload failed: %s", e)
             return f"❌ Skills reload failed: {e}"
 
+    async def _handle_refresh_memory_command(self, event: "MessageEvent") -> str:
+        """Handle /refresh-memory — re-read memory files, queue a note for next turn.
+
+        Re-reads MEMORY.md, USER.md, SOUL.md, and SHARED_STATE.md from disk
+        and queues a one-shot note that gets prepended to the NEXT user
+        message in this session.  Does NOT rebuild the system prompt — prefix
+        caching stays intact.
+
+        Subcommands:
+            /refresh           — all 4 files (default)
+            /refresh memory    — MEMORY.md + USER.md only
+            /refresh state     — SHARED_STATE.md only
+            /refresh full      — all 4 files + skills reload
+
+        Same one-shot queue pattern as ``_handle_reload_skills_command``.
+        """
+        import asyncio
+        from datetime import datetime, timezone
+        from pathlib import Path as _Path
+
+        parts = (event.text or "").strip().split()
+        scope = parts[1].lower() if len(parts) > 1 else None
+        if scope not in ("memory", "state", "full"):
+            scope = None  # default: all 4 files
+
+        read_soul = scope is None or scope == "full"
+        read_memory = scope is None or scope in ("memory", "full")
+        read_user = scope is None or scope in ("memory", "full")
+        read_shared = scope is None or scope in ("state", "full")
+
+        loop = asyncio.get_running_loop()
+        try:
+            def _read_sources():
+                ts = datetime.now(timezone.utc).isoformat()
+                sections_note = [
+                    f"[MEMORY REFRESH at {ts} — supersedes all prior state snapshots.",
+                    "If earlier messages reference different state content, THIS version is current.]",
+                    "",
+                ]
+                sections_note.append("Sources refreshed:")
+                note_bodies = []
+                summary_lines = []
+
+                # --- SOUL.md ---
+                if read_soul:
+                    try:
+                        from agent.prompt_builder import load_soul_md
+                        soul_content = load_soul_md()
+                    except Exception:
+                        soul_content = None
+                    if soul_content:
+                        cc = len(soul_content)
+                        sections_note.append(f"- SOUL.md: {cc:,} chars loaded")
+                        summary_lines.append(f"SOUL.md: {cc:,} chars")
+                        t = soul_content[:3000]
+                        if len(soul_content) > 3000:
+                            t += f"\n[...truncated {len(soul_content) - 3000:,} chars]"
+                        note_bodies.append(f"--- SOUL.md (identity) ---\n{t}")
+                    else:
+                        sections_note.append("- SOUL.md: not found")
+                        summary_lines.append("SOUL.md: not found")
+
+                # --- MEMORY.md ---
+                if read_memory:
+                    try:
+                        from tools.memory_tool import get_memory_dir
+                        mem_dir = get_memory_dir()
+                        mem_path = mem_dir / "MEMORY.md"
+                        if mem_path.exists():
+                            mem_text = mem_path.read_text(encoding="utf-8").strip()
+                            if mem_text:
+                                entries = [e.strip() for e in mem_text.split("\n§\n") if e.strip()]
+                                cc = len(mem_text)
+                                sections_note.append(f"- MEMORY.md: {len(entries)} entries, {cc:,} chars")
+                                summary_lines.append(f"MEMORY.md: {len(entries)} entries, {cc:,} chars")
+                                t = mem_text[:3000]
+                                if len(mem_text) > 3000:
+                                    t += f"\n[...truncated {len(mem_text) - 3000:,} chars]"
+                                note_bodies.append(f"--- MEMORY.md (persistent memory) ---\n{t}")
+                            else:
+                                sections_note.append("- MEMORY.md: empty")
+                                summary_lines.append("MEMORY.md: empty")
+                        else:
+                            sections_note.append("- MEMORY.md: not found")
+                            summary_lines.append("MEMORY.md: not found")
+                    except Exception as e:
+                        sections_note.append(f"- MEMORY.md: error ({e})")
+                        summary_lines.append("MEMORY.md: error")
+
+                # --- USER.md ---
+                if read_user:
+                    try:
+                        from tools.memory_tool import get_memory_dir
+                        mem_dir = get_memory_dir()
+                        user_path = mem_dir / "USER.md"
+                        if user_path.exists():
+                            user_text = user_path.read_text(encoding="utf-8").strip()
+                            if user_text:
+                                entries = [e.strip() for e in user_text.split("\n§\n") if e.strip()]
+                                cc = len(user_text)
+                                sections_note.append(f"- USER.md: {len(entries)} entries, {cc:,} chars")
+                                summary_lines.append(f"USER.md: {len(entries)} entries, {cc:,} chars")
+                                t = user_text[:2000]
+                                if len(user_text) > 2000:
+                                    t += f"\n[...truncated {len(user_text) - 2000:,} chars]"
+                                note_bodies.append(f"--- USER.md (user profile) ---\n{t}")
+                            else:
+                                sections_note.append("- USER.md: empty")
+                                summary_lines.append("USER.md: empty")
+                        else:
+                            sections_note.append("- USER.md: not found")
+                            summary_lines.append("USER.md: not found")
+                    except Exception as e:
+                        sections_note.append(f"- USER.md: error ({e})")
+                        summary_lines.append("USER.md: error")
+
+                # --- SHARED_STATE.md ---
+                if read_shared:
+                    shared_path = _Path.home() / "Vaults" / "Company_HQ" / "SHARED_STATE.md"
+                    try:
+                        if shared_path.exists():
+                            shared_text = shared_path.read_text(encoding="utf-8").strip()
+                            if shared_text:
+                                cc = len(shared_text)
+                                sections_note.append(f"- SHARED_STATE.md: {cc:,} chars loaded")
+                                summary_lines.append(f"SHARED_STATE.md: {cc:,} chars")
+                                t = shared_text[:2000]
+                                if len(shared_text) > 2000:
+                                    t += f"\n[...truncated {len(shared_text) - 2000:,} chars]"
+                                note_bodies.append(f"--- SHARED_STATE.md (shared operational state) ---\n{t}")
+                            else:
+                                sections_note.append("- SHARED_STATE.md: empty")
+                                summary_lines.append("SHARED_STATE.md: empty")
+                        else:
+                            sections_note.append("- SHARED_STATE.md: not found")
+                            summary_lines.append("SHARED_STATE.md: not found")
+                    except Exception as e:
+                        sections_note.append(f"- SHARED_STATE.md: error ({e})")
+                        summary_lines.append("SHARED_STATE.md: error")
+
+                # Assemble full note
+                if note_bodies:
+                    sections_note.append("")
+                    sections_note.extend(note_bodies)
+                sections_note.append("")
+                sections_note.append(
+                    "Note: The system prompt retains the session-start snapshot of these files. "
+                    "The content above is a live re-read from disk. Use this refreshed content "
+                    "for all subsequent responses in this session. If there are conflicts between "
+                    "the system prompt snapshot and this refresh, prefer the refreshed version.]"
+                )
+                return "\n".join(sections_note), summary_lines
+
+            note, summary_lines = await loop.run_in_executor(None, _read_sources)
+
+            session_key = self._session_key_for_source(event.source)
+            if not hasattr(self, "_pending_memory_refresh_notes"):
+                self._pending_memory_refresh_notes = {}
+            if session_key:
+                self._pending_memory_refresh_notes[session_key] = note
+
+            # For "full" scope, also trigger a skills reload
+            if scope == "full":
+                try:
+                    skills_result = await self._handle_reload_skills_command(event)
+                    summary_lines.append("Skills: reloaded")
+                except Exception as e:
+                    summary_lines.append(f"Skills: reload failed ({e})")
+
+            scope_label = scope or "all"
+            lines = [f"🔄 **Memory Refreshed** (scope: {scope_label})\n"]
+            for sl in summary_lines:
+                lines.append(f"  • {sl}")
+            lines.append("\nRefreshed content will be included in the next turn.")
+            lines.append("System prompt unchanged (prompt caching preserved).")
+            return "\n".join(lines)
+
+        except Exception as e:
+            logger.warning("Memory refresh failed: %s", e)
+            return f"❌ Memory refresh failed: {e}"
+
+    def _check_shared_context_pulse_gateway(self, session_key: Optional[str]) -> Optional[str]:
+        """Check shared context pulse for a gateway session."""
+        if not getattr(self, '_shared_pulse_enabled', None):
+            if getattr(self, '_shared_pulse_checked', False):
+                return None
+            self._shared_pulse_checked = True
+            try:
+                from hermes_cli.config import load_config
+                cfg = load_config()
+                if cfg.get("agent", {}).get("shared_context_pulse"):
+                    self._shared_pulse_enabled = True
+                else:
+                    return None
+            except Exception:
+                return None
+
+        if not session_key:
+            return None
+
+        if not hasattr(self, '_shared_context_pulses'):
+            self._shared_context_pulses = {}
+
+        if session_key not in self._shared_context_pulses:
+            from hermes_cli.shared_pulse import SharedStatePulse
+            self._shared_context_pulses[session_key] = SharedStatePulse()
+
+        return self._shared_context_pulses[session_key].check()
+
     # ------------------------------------------------------------------
     # Slash-command confirmation primitive (generic)
     # ------------------------------------------------------------------
@@ -12526,6 +12775,16 @@ class GatewayRunner:
         )
         if isinstance(pending_skills_reload_notes, dict):
             pending_skills_reload_notes.pop(session_key, None)
+
+        pending_memory_refresh_notes = getattr(
+            self, "_pending_memory_refresh_notes", None
+        )
+        if isinstance(pending_memory_refresh_notes, dict):
+            pending_memory_refresh_notes.pop(session_key, None)
+
+        shared_pulses = getattr(self, "_shared_context_pulses", None)
+        if isinstance(shared_pulses, dict):
+            shared_pulses.pop(session_key, None)
 
         pending_approvals = getattr(self, "_pending_approvals", None)
         if isinstance(pending_approvals, dict):
@@ -14174,6 +14433,37 @@ class GatewayRunner:
                     + message
                 )
 
+            # Thin boot: auto-inject deferred context on first user message
+            # per session.  Same one-shot pattern as /refresh full.
+            if not hasattr(self, "_thin_boot_injected_sessions"):
+                self._thin_boot_injected_sessions: set = set()
+            try:
+                from hermes_cli.config import load_config as _gw_load_cfg
+                _gw_boot_mode = _gw_load_cfg().get("agent", {}).get("boot_mode", "full")
+            except Exception:
+                _gw_boot_mode = "full"
+            if (
+                _gw_boot_mode == "thin"
+                and session_key
+                and session_key not in self._thin_boot_injected_sessions
+            ):
+                try:
+                    import asyncio as _aio
+                    from types import SimpleNamespace as _NS
+                    _thin_evt = _NS(text="refresh full", source=event.source)
+                    try:
+                        _loop = _aio.get_running_loop()
+                    except RuntimeError:
+                        _loop = getattr(self, "_gateway_loop", None)
+                    if _loop is not None and not _loop.is_closed():
+                        _fut = _aio.run_coroutine_threadsafe(
+                            self._handle_refresh_memory_command(_thin_evt), _loop
+                        )
+                        _fut.result(timeout=30)
+                    self._thin_boot_injected_sessions.add(session_key)
+                except Exception as _tbe:
+                    logger.warning("Thin boot deferred context injection failed: %s", _tbe)
+
             # Consume one-shot /reload-skills note (if the user ran
             # /reload-skills since their last turn in this session). Same
             # queue pattern as CLI: prepend to the NEXT user message, then
@@ -14184,6 +14474,25 @@ class GatewayRunner:
                 _srn = _pending_notes.pop(session_key, None)
                 if _srn:
                     message = _srn + "\n\n" + message
+
+            # Consume one-shot /refresh-memory note (same pattern as
+            # /reload-skills above).
+            _pending_mem_notes = getattr(self, "_pending_memory_refresh_notes", None)
+            if _pending_mem_notes and session_key and session_key in _pending_mem_notes:
+                _mrn = _pending_mem_notes.pop(session_key, None)
+                if _mrn:
+                    message = _mrn + "\n\n" + message
+                    # Re-baseline shared context pulse so it does not
+                    # re-inject SHARED_STATE.md content that /refresh
+                    # or thin boot already included in this turn.
+                    _pulses = getattr(self, '_shared_context_pulses', {})
+                    if session_key and session_key in _pulses:
+                        _pulses[session_key].re_baseline()
+
+            # Shared context pulse — auto-detect SHARED_STATE.md changes.
+            _pulse_note = self._check_shared_context_pulse_gateway(session_key)
+            if _pulse_note:
+                message = _pulse_note + "\n\n" + message
 
             _approval_session_key = session_key or ""
             _approval_session_token = set_current_session_key(_approval_session_key)

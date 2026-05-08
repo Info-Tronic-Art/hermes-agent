@@ -125,6 +125,73 @@ class TestResolveCommand:
 
 
 # ---------------------------------------------------------------------------
+# /refresh-memory command
+# ---------------------------------------------------------------------------
+
+class TestRefreshMemoryCommand:
+    def test_refresh_memory_in_registry(self):
+        """refresh-memory command exists in the registry."""
+        cmd = resolve_command("refresh-memory")
+        assert cmd is not None
+        assert cmd.name == "refresh-memory"
+
+    def test_refresh_memory_alias(self):
+        """refresh_memory (underscore) resolves to refresh-memory."""
+        cmd = resolve_command("refresh_memory")
+        assert cmd is not None
+        assert cmd.name == "refresh-memory"
+
+    def test_refresh_memory_category(self):
+        cmd = resolve_command("refresh-memory")
+        assert cmd.category == "Session"
+
+    def test_refresh_memory_not_cli_only(self):
+        """refresh-memory should be available in both CLI and gateway."""
+        cmd = resolve_command("refresh-memory")
+        assert not cmd.cli_only
+        assert not cmd.gateway_only
+
+    def test_refresh_memory_in_commands_dict(self):
+        assert "/refresh-memory" in COMMANDS
+
+    def test_refresh_memory_in_gateway_known(self):
+        assert "refresh-memory" in GATEWAY_KNOWN_COMMANDS
+        assert "refresh_memory" in GATEWAY_KNOWN_COMMANDS
+
+    def test_refresh_alias_resolves(self):
+        """'refresh' (short alias) resolves to refresh-memory."""
+        cmd = resolve_command("refresh")
+        assert cmd is not None
+        assert cmd.name == "refresh-memory"
+
+    def test_refresh_has_subcommands(self):
+        """refresh-memory command has memory/state/full subcommands."""
+        cmd = resolve_command("refresh-memory")
+        assert cmd.subcommands == ("memory", "state", "full")
+
+    def test_refresh_has_args_hint(self):
+        """refresh-memory command has an args_hint for subcommands."""
+        cmd = resolve_command("refresh-memory")
+        assert cmd.args_hint == "[memory|state|full]"
+
+    def test_refresh_alias_in_commands_dict(self):
+        """The /refresh alias should appear in the COMMANDS dict."""
+        assert "/refresh" in COMMANDS
+
+    def test_refresh_alias_in_gateway_known(self):
+        """The 'refresh' alias should be in GATEWAY_KNOWN_COMMANDS."""
+        assert "refresh" in GATEWAY_KNOWN_COMMANDS
+
+    def test_refresh_subcommands_in_subcommands_dict(self):
+        """refresh-memory subcommands should appear in the SUBCOMMANDS dict."""
+        assert "/refresh-memory" in SUBCOMMANDS
+        subs = SUBCOMMANDS["/refresh-memory"]
+        assert "memory" in subs
+        assert "state" in subs
+        assert "full" in subs
+
+
+# ---------------------------------------------------------------------------
 # Derived dicts (backwards compat)
 # ---------------------------------------------------------------------------
 

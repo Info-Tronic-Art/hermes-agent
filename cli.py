@@ -2465,6 +2465,34 @@ class HermesCLI:
         self._background_tasks: Dict[str, threading.Thread] = {}
         self._background_task_counter = 0
 
+        # Multi-instance coordination: register this CLI session
+        self._session_registry = None
+        self._session_file = None
+        coord_config = CLI_CONFIG.get("coordination", {})
+        if coord_config.get("enabled", True):
+            try:
+                from hermes_cli.coordination import SessionRegistry
+                sessions_dir = os.path.join(
+                    str(_hermes_home),
+                    coord_config.get("session_dir", "coordination/sessions"),
+                )
+                self._session_registry = SessionRegistry(sessions_dir)
+                self._session_file = self._session_registry.register(
+                    platform="cli",
+                    profile=CLI_CONFIG.get("profile", "default"),
+                    session_id=self.session_id,
+                    hermes_home=str(_hermes_home),
+                )
+                atexit.register(self._deregister_coordination_session)
+            except Exception as e:
+                logger.debug("Coordination session registration failed: %s", e)
+
+    def _deregister_coordination_session(self):
+        """Deregister this instance from the coordination session registry."""
+        if self._session_registry and self._session_file:
+            self._session_registry.deregister(self._session_file)
+            self._session_file = None
+
     def _invalidate(self, min_interval: float = 0.25) -> None:
         """Throttled UI repaint — prevents terminal blinking on slow/SSH connections."""
         if getattr(self, "_resize_recovery_pending", False):
@@ -3928,6 +3956,10 @@ class HermesCLI:
             # Store reference for atexit memory provider shutdown
             global _active_agent_ref
             _active_agent_ref = self.agent
+            # Thin boot: flag for deferred context injection on first turn
+            _boot_mode = self.config.get("agent", {}).get("boot_mode", "full")
+            self._thin_boot_pending = (_boot_mode == "thin")
+            self._thin_boot_context_injected = False
             # Route agent status output through prompt_toolkit so ANSI escape
             # sequences aren't garbled by patch_stdout's StdoutProxy (#2262).
             self.agent._print_fn = _cprint
@@ -6851,6 +6883,9 @@ class HermesCLI:
         elif canonical == "reload-skills":
             with self._busy_command(self._slow_command_status(cmd_original)):
                 self._reload_skills()
+        elif canonical == "refresh-memory":
+            with self._busy_command(self._slow_command_status(cmd_original)):
+                self._refresh_memory(command=cmd_original)
         elif canonical == "browser":
             self._handle_browser_command(cmd_original)
         elif canonical == "plugins":
@@ -8438,6 +8473,203 @@ class HermesCLI:
         except Exception as e:
             print(f"  ❌ Skills reload failed: {e}")
 
+    def _refresh_memory(self, command: str = "") -> None:
+        """Refresh memory, user profile, identity, and shared state.
+
+        Re-reads MEMORY.md, USER.md, SOUL.md, and SHARED_STATE.md from disk
+        and queues a one-shot note that gets prepended to the next user
+        message.  This does NOT rebuild the system prompt — prefix caching
+        stays intact.  The model sees the refreshed content as contextual
+        information at the top of the next turn.
+
+        Subcommands:
+            /refresh           — all 4 files (default)
+            /refresh memory    — MEMORY.md + USER.md only
+            /refresh state     — SHARED_STATE.md only
+            /refresh full      — all 4 files + skills reload
+
+        Same one-shot queue pattern as ``_reload_skills`` and
+        ``_pending_model_switch_note``.
+        """
+        from datetime import timezone
+        from pathlib import Path as _Path
+
+        parts = command.split()
+        scope = parts[1].lower() if len(parts) > 1 else None
+        if scope not in ("memory", "state", "full"):
+            scope = None  # default: all 4 files
+
+        read_soul = scope is None or scope == "full"
+        read_memory = scope is None or scope in ("memory", "full")
+        read_user = scope is None or scope in ("memory", "full")
+        read_shared = scope is None or scope in ("state", "full")
+
+        scope_label = scope or "all"
+        if not self._command_running:
+            print(f"🔄 Refreshing memory & shared state (scope: {scope_label})...")
+
+        ts = datetime.now(timezone.utc).isoformat()
+        sections_note = [
+            f"[MEMORY REFRESH at {ts} — supersedes all prior state snapshots.",
+            "If earlier messages reference different state content, THIS version is current.]",
+            "",
+        ]
+        sections_note.append("Sources refreshed:")
+        note_bodies: list[str] = []
+        summary_lines: list[str] = []
+
+        # --- SOUL.md (identity) ---
+        if read_soul:
+            try:
+                from agent.prompt_builder import load_soul_md
+                soul_content = load_soul_md()
+            except Exception:
+                soul_content = None
+            if soul_content:
+                char_count = len(soul_content)
+                sections_note.append(f"- SOUL.md: {char_count:,} chars loaded")
+                summary_lines.append(f"  SOUL.md        {char_count:,} chars")
+                truncated = soul_content[:3000]
+                if len(soul_content) > 3000:
+                    truncated += f"\n[...truncated {len(soul_content) - 3000:,} chars]"
+                note_bodies.append(f"--- SOUL.md (identity) ---\n{truncated}")
+            else:
+                sections_note.append("- SOUL.md: not found")
+                summary_lines.append("  SOUL.md        not found")
+
+        # --- MEMORY.md ---
+        if read_memory:
+            try:
+                from tools.memory_tool import get_memory_dir
+                mem_dir = get_memory_dir()
+                mem_path = mem_dir / "MEMORY.md"
+                if mem_path.exists():
+                    mem_text = mem_path.read_text(encoding="utf-8").strip()
+                    if mem_text:
+                        mem_entries = [e.strip() for e in mem_text.split("\n§\n") if e.strip()]
+                        char_count = len(mem_text)
+                        sections_note.append(f"- MEMORY.md: {len(mem_entries)} entries, {char_count:,} chars")
+                        summary_lines.append(f"  MEMORY.md      {len(mem_entries)} entries, {char_count:,} chars")
+                        truncated = mem_text[:3000]
+                        if len(mem_text) > 3000:
+                            truncated += f"\n[...truncated {len(mem_text) - 3000:,} chars]"
+                        note_bodies.append(f"--- MEMORY.md (persistent memory) ---\n{truncated}")
+                    else:
+                        sections_note.append("- MEMORY.md: empty")
+                        summary_lines.append("  MEMORY.md      empty")
+                else:
+                    sections_note.append("- MEMORY.md: not found")
+                    summary_lines.append("  MEMORY.md      not found")
+            except Exception as e:
+                sections_note.append(f"- MEMORY.md: error ({e})")
+                summary_lines.append(f"  MEMORY.md      error")
+
+        # --- USER.md ---
+        if read_user:
+            try:
+                from tools.memory_tool import get_memory_dir
+                mem_dir = get_memory_dir()
+                user_path = mem_dir / "USER.md"
+                if user_path.exists():
+                    user_text = user_path.read_text(encoding="utf-8").strip()
+                    if user_text:
+                        user_entries = [e.strip() for e in user_text.split("\n§\n") if e.strip()]
+                        char_count = len(user_text)
+                        sections_note.append(f"- USER.md: {len(user_entries)} entries, {char_count:,} chars")
+                        summary_lines.append(f"  USER.md        {len(user_entries)} entries, {char_count:,} chars")
+                        truncated = user_text[:2000]
+                        if len(user_text) > 2000:
+                            truncated += f"\n[...truncated {len(user_text) - 2000:,} chars]"
+                        note_bodies.append(f"--- USER.md (user profile) ---\n{truncated}")
+                    else:
+                        sections_note.append("- USER.md: empty")
+                        summary_lines.append("  USER.md        empty")
+                else:
+                    sections_note.append("- USER.md: not found")
+                    summary_lines.append("  USER.md        not found")
+            except Exception as e:
+                sections_note.append(f"- USER.md: error ({e})")
+                summary_lines.append(f"  USER.md        error")
+
+        # --- SHARED_STATE.md ---
+        if read_shared:
+            shared_path = _Path.home() / "Vaults" / "Company_HQ" / "SHARED_STATE.md"
+            try:
+                if shared_path.exists():
+                    shared_text = shared_path.read_text(encoding="utf-8").strip()
+                    if shared_text:
+                        char_count = len(shared_text)
+                        sections_note.append(f"- SHARED_STATE.md: {char_count:,} chars loaded")
+                        summary_lines.append(f"  SHARED_STATE   {char_count:,} chars")
+                        truncated = shared_text[:2000]
+                        if len(shared_text) > 2000:
+                            truncated += f"\n[...truncated {len(shared_text) - 2000:,} chars]"
+                        note_bodies.append(f"--- SHARED_STATE.md (shared operational state) ---\n{truncated}")
+                    else:
+                        sections_note.append("- SHARED_STATE.md: empty")
+                        summary_lines.append("  SHARED_STATE   empty")
+                else:
+                    sections_note.append("- SHARED_STATE.md: not found (~/Vaults/Company_HQ/SHARED_STATE.md)")
+                    summary_lines.append("  SHARED_STATE   not found")
+            except Exception as e:
+                sections_note.append(f"- SHARED_STATE.md: error ({e})")
+                summary_lines.append(f"  SHARED_STATE   error")
+
+        # Assemble the full note
+        if note_bodies:
+            sections_note.append("")
+            sections_note.extend(note_bodies)
+        sections_note.append("")
+        sections_note.append(
+            "Note: The system prompt retains the session-start snapshot of these files. "
+            "The content above is a live re-read from disk. Use this refreshed content "
+            "for all subsequent responses in this session. If there are conflicts between "
+            "the system prompt snapshot and this refresh, prefer the refreshed version.]"
+        )
+        self._pending_memory_refresh_note = "\n".join(sections_note)
+
+        # For "full" scope, also trigger a skills reload
+        if scope == "full":
+            try:
+                self._reload_skills()
+                summary_lines.append("  Skills         reloaded")
+            except Exception as e:
+                summary_lines.append(f"  Skills         reload failed ({e})")
+
+        # Print user-facing summary
+        print("  Memory refresh queued for next turn:")
+        for line in summary_lines:
+            print(line)
+        print("")
+        print("  The refreshed content will be included in your next message to the agent.")
+        print("  System prompt is unchanged (prompt caching preserved).")
+
+    def _check_shared_context_pulse(self) -> Optional[str]:
+        """Check if SHARED_STATE.md changed since the last turn.
+
+        Returns a note string to prepend, or None if disabled/unchanged.
+        Lazy-initializes the pulse on first call.
+        """
+        if not getattr(self, '_shared_pulse_enabled', None):
+            if getattr(self, '_shared_pulse_checked', False):
+                return None
+            self._shared_pulse_checked = True
+            try:
+                from hermes_cli.config import load_config
+                cfg = load_config()
+                if cfg.get("agent", {}).get("shared_context_pulse"):
+                    self._shared_pulse_enabled = True
+                else:
+                    return None
+            except Exception:
+                return None
+
+        if not hasattr(self, '_shared_pulse'):
+            from hermes_cli.shared_pulse import SharedStatePulse
+            self._shared_pulse = SharedStatePulse()
+
+        return self._shared_pulse.check()
+
     # ====================================================================
     # Tool-call generation indicator (shown during streaming)
     # ====================================================================
@@ -9679,6 +9911,16 @@ class HermesCLI:
                 except Exception:
                     pass
                 agent_message = _voice_prefix + message if _voice_prefix else message
+                # Thin boot: auto-inject deferred context on first user message.
+                # This triggers the same logic as /refresh full, loading all
+                # memory, profile, identity, shared state, and skills into a
+                # pending note — keeping the system prompt (and its cache) intact.
+                if getattr(self, '_thin_boot_pending', False) and not getattr(self, '_thin_boot_context_injected', False):
+                    try:
+                        self._refresh_memory(command="refresh full")
+                        self._thin_boot_context_injected = True
+                    except Exception as _tbe:
+                        logger.warning("Thin boot deferred context injection failed: %s", _tbe)
                 # Prepend pending model switch note so the model knows about the switch
                 _msn = getattr(self, '_pending_model_switch_note', None)
                 if _msn:
@@ -9691,6 +9933,22 @@ class HermesCLI:
                 if _srn:
                     agent_message = _srn + "\n\n" + agent_message
                     self._pending_skills_reload_note = None
+                # Prepend pending /refresh-memory note so the model sees
+                # the latest memory/profile/shared-state content. Same
+                # one-shot queue pattern as the skills-reload note above.
+                _mrn = getattr(self, '_pending_memory_refresh_note', None)
+                if _mrn:
+                    agent_message = _mrn + "\n\n" + agent_message
+                    self._pending_memory_refresh_note = None
+                    # Re-baseline shared context pulse so it does not
+                    # re-inject SHARED_STATE.md content that /refresh
+                    # or thin boot already included in this turn.
+                    if hasattr(self, '_shared_pulse'):
+                        self._shared_pulse.re_baseline()
+                # Shared context pulse — auto-detect SHARED_STATE.md changes.
+                _pulse = self._check_shared_context_pulse()
+                if _pulse:
+                    agent_message = _pulse + "\n\n" + agent_message
                 try:
                     result = self.agent.run_conversation(
                         user_message=agent_message,
@@ -12334,6 +12592,8 @@ class HermesCLI:
                     )
                 except Exception:
                     pass
+            # Deregister coordination session (belt-and-suspenders with atexit)
+            self._deregister_coordination_session()
             _run_cleanup()
             self._print_exit_summary()
 

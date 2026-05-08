@@ -896,6 +896,51 @@ def profile_env(tmp_path, monkeypatch):
 
 ---
 
+## Thin Boot Mode
+
+Hermes supports a thin boot mode that reduces the system prompt from 10K-30K+ tokens to ~2K tokens. Configuration:
+
+```yaml
+# config.yaml
+agent:
+  boot_mode: thin          # "thin" or "full" (default: full)
+  defer_context_files: true # defers context file loading to first turn
+  context_budget_warn: 50000
+memory:
+  defer_to_first_turn: true  # defers memory loading to first turn
+```
+
+When `boot_mode: thin`, Hermes boots with:
+- SOUL-thin.md (minimal intent-router identity)
+- Skills index (names only, no descriptions)
+- SHARED_STATE summary (active tasks + blocked items, 500 chars max)
+- Metadata (timestamp, model, platform)
+
+On the first user message, full context is automatically injected via the pending-note pattern (same as /refresh full).
+
+**Important:** `boot_mode: full` is the default and remains completely unchanged. Thin mode is opt-in.
+
+---
+
+## Multi-Instance Coordination
+
+When multiple Hermes instances run concurrently (CLI + Gateway, multiple terminals, etc.), the coordination layer prevents conflicts:
+
+- **Session Registry:** Each instance registers at `~/.hermes/coordination/sessions/`. Stale entries are cleaned via PID liveness checking.
+- **Claim Manager:** Atomic claim files at `~/.hermes/coordination/claims/` prevent duplicate Harmony dispatches.
+- **Pending Queue:** Timestamped files at `~/.hermes/coordination/pending/` enable eventual-consistent shared file updates.
+
+Configuration:
+```yaml
+coordination:
+  enabled: true
+  stale_threshold_seconds: 3600
+```
+
+The /status command shows active Hermes instances from the session registry.
+
+---
+
 ## Testing
 
 **ALWAYS use `scripts/run_tests.sh`** — do not call `pytest` directly. The script enforces
