@@ -2,6 +2,12 @@
 
 Instructions for AI coding assistants and developers working on the hermes-agent codebase.
 
+## Domain Language
+
+Read `CONTEXT.md` at the project root for canonical domain terms. Use those
+terms in code, comments, commit messages, and discussions. When you encounter
+an _Avoid_ synonym, use the canonical term instead in new code.
+
 ## Development Environment
 
 ```bash
