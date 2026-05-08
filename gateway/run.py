@@ -14448,10 +14448,11 @@ class GatewayRunner:
                 and session_key not in self._thin_boot_injected_sessions
             ):
                 try:
-                    # Build a synthetic event to call the refresh handler
+                    import asyncio as _aio
                     from types import SimpleNamespace as _NS
                     _thin_evt = _NS(text="refresh full", source=event.source)
-                    await self._handle_refresh_memory_command(_thin_evt)
+                    _loop = _aio.get_event_loop()
+                    _loop.run_until_complete(self._handle_refresh_memory_command(_thin_evt))
                     self._thin_boot_injected_sessions.add(session_key)
                 except Exception as _tbe:
                     logger.warning("Thin boot deferred context injection failed: %s", _tbe)
