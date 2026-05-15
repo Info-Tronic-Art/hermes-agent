@@ -347,12 +347,12 @@ class TestResetCommandWithTitle:
 
 
 class TestNewInHelp:
-    """Verify /new appears in help text with the [name] args hint."""
+    """Verify /new appears in help text with the args hint."""
 
     def test_new_command_in_help_output(self):
-        """The gateway help output includes /new with the [name] hint."""
+        """The gateway help output includes /new with the args hint."""
         from hermes_cli.commands import gateway_help_lines
         lines = gateway_help_lines()
         new_line = next((line for line in lines if line.startswith("`/new ")), None)
         assert new_line is not None
-        assert "[name]" in new_line
+        assert "[name|memory|full]" in new_line

@@ -7411,8 +7411,26 @@ class GatewayRunner:
             new_entry = self.session_store.get_or_create_session(source, force_new=True)
             header = self._telegram_topic_new_header(source) or "✨ New session started!"
 
+        # Check for /new memory or /new full — schedule durable memory
+        # refresh on the next turn using the same one-shot note queue that
+        # /refresh-memory uses.  These keywords are consumed here so they
+        # are NOT treated as a session title below.
+        _raw_arg = event.get_command_args().strip()
+        _refresh_scope: Optional[str] = None
+        if _raw_arg.lower() in ("memory", "full"):
+            _refresh_scope = _raw_arg.lower()
+            # Build a thin event whose text looks like "/refresh <scope>"
+            # so _handle_refresh_memory_command parses the scope correctly.
+            from types import SimpleNamespace as _NS
+            _refresh_text = f"refresh {_refresh_scope}"
+            _refresh_evt = _NS(text=_refresh_text, source=event.source)
+            try:
+                await self._handle_refresh_memory_command(_refresh_evt)
+            except Exception:
+                logger.warning("Memory refresh scheduling failed after /new %s", _refresh_scope, exc_info=True)
+
         # Set session title if provided with /new <title>
-        _title_arg = event.get_command_args().strip()
+        _title_arg = _raw_arg if _refresh_scope is None else ""
         _title_note = ""
         if _title_arg and self._session_db and new_entry:
             from hermes_state import SessionDB
@@ -7454,6 +7472,13 @@ class GatewayRunner:
         except Exception:
             pass
 
+        # Append memory-refresh notice when /new memory or /new full was used
+        _refresh_note = ""
+        if _refresh_scope == "memory":
+            _refresh_note = "\n🔄 Durable memory will refresh on next turn."
+        elif _refresh_scope == "full":
+            _refresh_note = "\n🔄 Full context (memory + skills) will refresh on next turn."
+
         # Append a random tip to the reset message
         try:
             from hermes_cli.tips import get_random_tip
@@ -7462,8 +7487,8 @@ class GatewayRunner:
             _tip_line = ""
 
         if session_info:
-            return EphemeralReply(f"{header}\n\n{session_info}{_tip_line}")
-        return EphemeralReply(f"{header}{_tip_line}")
+            return EphemeralReply(f"{header}{_refresh_note}\n\n{session_info}{_tip_line}")
+        return EphemeralReply(f"{header}{_refresh_note}{_tip_line}")
 
     async def _handle_profile_command(self, event: MessageEvent) -> str:
         """Handle /profile — show active profile name and home directory."""

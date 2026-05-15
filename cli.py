@@ -6807,8 +6807,19 @@ class HermesCLI:
                     _cprint("  Session database not available.")
         elif canonical == "new":
             parts = cmd_original.split(maxsplit=1)
-            title = parts[1].strip() if len(parts) > 1 else None
-            self.new_session(title=title)
+            _new_arg = parts[1].strip() if len(parts) > 1 else None
+            # /new memory and /new full: start clean + schedule memory refresh
+            _new_refresh_scope = None
+            if _new_arg and _new_arg.lower() in ("memory", "full"):
+                _new_refresh_scope = _new_arg.lower()
+                self.new_session(title=None)
+                self._refresh_memory(command=f"refresh {_new_refresh_scope}")
+                if _new_refresh_scope == "memory":
+                    _cprint("  🔄 Durable memory will refresh on next turn.")
+                else:
+                    _cprint("  🔄 Full context (memory + skills) will refresh on next turn.")
+            else:
+                self.new_session(title=_new_arg)
         elif canonical == "resume":
             self._handle_resume_command(cmd_original)
         elif canonical == "model":
