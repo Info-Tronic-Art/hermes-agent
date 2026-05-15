@@ -5294,6 +5294,17 @@ class GatewayRunner:
                 # doesn't think an agent is still active.
                 return await self._handle_reset_command(event)
 
+            # /eos must interrupt the running agent first — end-of-session
+            # closeout needs exclusive access to review and save memory.
+            if _cmd_def_inner and _cmd_def_inner.name == "eos":
+                await self._interrupt_and_clear_session(
+                    _quick_key,
+                    source,
+                    interrupt_reason="eos_command",
+                    invalidation_reason="eos_command",
+                )
+                return await self._handle_eos_command(event)
+
             # /queue <prompt> — queue without interrupting.
             # Semantics: each /queue invocation produces its own full agent
             # turn, processed in FIFO order after the current run (and any
@@ -5694,6 +5705,9 @@ class GatewayRunner:
 
         if canonical == "compress":
             return await self._handle_compress_command(event)
+
+        if canonical == "eos":
+            return await self._handle_eos_command(event)
 
         if canonical == "usage":
             return await self._handle_usage_command(event)
@@ -10045,6 +10059,167 @@ class GatewayRunner:
         except Exception as e:
             logger.warning("Manual compress failed: %s", e)
             return f"Compression failed: {e}"
+
+    async def _handle_eos_command(self, event: MessageEvent) -> Union[str, EphemeralReply]:
+        """Handle /eos command — end-of-session closeout.
+
+        Reviews the current conversation for durable takeaways, saves them
+        to memory via a one-shot agent run, then runs a memory health check
+        and returns a structured closeout summary.
+        """
+        source = event.source
+        session_entry = self.session_store.get_or_create_session(source)
+        history = self.session_store.load_transcript(session_entry.session_id)
+
+        if not history or len(history) < 2:
+            # Nothing to review — run health check only
+            try:
+                from hermes_cli.config import load_config as _load_eos_config
+                from hermes_cli.memory_health import memory_health_check
+                _hcfg = _load_eos_config() or {}
+                _mem_cfg = _hcfg.get("memory", {})
+                _agent_cfg = _hcfg.get("agent", {})
+                _health = memory_health_check(
+                    memory_enabled=_mem_cfg.get("memory_enabled", True),
+                    user_profile_enabled=_mem_cfg.get("user_profile_enabled", True),
+                    shared_context_pulse=bool(_agent_cfg.get("shared_context_pulse")),
+                )
+            except Exception:
+                from hermes_cli.memory_health import MemoryHealthResult
+                _health = MemoryHealthResult()
+            return (
+                "📋 Session closeout complete.\n\n"
+                "Saved: 0 item(s) — (not enough conversation to review)\n"
+                f"{_health.summary_line()}\n\n"
+                "✅ Safe to run /new memory for a fresh session."
+            )
+
+        # Build the EOS review prompt
+        eos_prompt = (
+            "[SYSTEM: End-of-session closeout]\n\n"
+            "Review this conversation and identify ONLY durable takeaways worth saving to memory. "
+            "Save each one using the memory tool (action='add', target='memory').\n\n"
+            "SAVE these categories:\n"
+            "- User preferences or corrections\n"
+            "- Stable workflow rules\n"
+            "- Environment facts (paths, configs, versions)\n"
+            "- Reusable lessons or procedures\n"
+            "- Important repo/system conventions\n\n"
+            "SKIP these categories:\n"
+            "- Full conversation transcript\n"
+            "- Temporary task progress or logs\n"
+            "- One-off status updates\n"
+            "- Bulky reports already stored elsewhere\n"
+            "- Raw data dumps\n\n"
+            "After saving, report EXACTLY in this format:\n"
+            "SAVED: <count> item(s) — <short label for each, comma-separated>\n"
+            "SKIPPED: <count> non-durable item(s) (<category summary>)\n"
+            "STATUS: clean\n\n"
+            "Be conservative — when in doubt, skip rather than save. "
+            "Do not save anything already in memory."
+        )
+
+        try:
+            from run_agent import AIAgent
+
+            session_key = self._session_key_for_source(source)
+            model, runtime_kwargs = self._resolve_session_agent_runtime(
+                source=source,
+                session_key=session_key,
+            )
+            if not runtime_kwargs.get("api_key"):
+                return "No provider configured — cannot run session closeout."
+
+            # Load conversation messages for context
+            msgs = [
+                {"role": m.get("role"), "content": m.get("content")}
+                for m in history
+                if m.get("role") in ("user", "assistant") and m.get("content")
+            ]
+
+            # Create a temporary agent with memory tools enabled
+            tmp_agent = AIAgent(
+                **runtime_kwargs,
+                model=model,
+                max_iterations=10,
+                quiet_mode=True,
+                skip_memory=False,
+                enabled_toolsets=["memory"],
+                session_id=session_entry.session_id,
+            )
+            try:
+                tmp_agent._print_fn = lambda *a, **kw: None
+
+                # Set conversation context so the agent can review it
+                tmp_agent.conversation_history = list(msgs)
+
+                loop = asyncio.get_running_loop()
+                result = await loop.run_in_executor(
+                    None,
+                    lambda: tmp_agent.run_conversation(
+                        user_message=eos_prompt,
+                    ),
+                )
+
+                agent_response = result.get("final_response", "") if result else ""
+            finally:
+                self._cleanup_agent_resources(tmp_agent)
+
+            # Run memory health check
+            try:
+                from hermes_cli.config import load_config as _load_eos_config2
+                from hermes_cli.memory_health import memory_health_check
+                _hcfg2 = _load_eos_config2() or {}
+                _mem_cfg2 = _hcfg2.get("memory", {})
+                _agent_cfg2 = _hcfg2.get("agent", {})
+                _health = memory_health_check(
+                    memory_enabled=_mem_cfg2.get("memory_enabled", True),
+                    user_profile_enabled=_mem_cfg2.get("user_profile_enabled", True),
+                    shared_context_pulse=bool(_agent_cfg2.get("shared_context_pulse")),
+                )
+            except Exception:
+                from hermes_cli.memory_health import MemoryHealthResult
+                _health = MemoryHealthResult()
+
+            health_status = "OK" if _health.ok else "WARN"
+            health_detail = _health.summary_line()
+
+            # Build closeout message
+            lines = [
+                "📋 Session closeout complete.",
+                "",
+            ]
+            if agent_response:
+                lines.append(agent_response.strip())
+                lines.append("")
+            lines.append(f"Memory check: {health_status} — {health_detail}")
+            lines.append("")
+            lines.append("✅ Safe to run /new memory for a fresh session.")
+
+            return "\n".join(lines)
+
+        except Exception as e:
+            logger.warning("EOS closeout failed: %s", e)
+            # Still run health check even if the agent part failed
+            try:
+                from hermes_cli.config import load_config as _load_eos_config3
+                from hermes_cli.memory_health import memory_health_check
+                _hcfg3 = _load_eos_config3() or {}
+                _mem_cfg3 = _hcfg3.get("memory", {})
+                _agent_cfg3 = _hcfg3.get("agent", {})
+                _health = memory_health_check(
+                    memory_enabled=_mem_cfg3.get("memory_enabled", True),
+                    user_profile_enabled=_mem_cfg3.get("user_profile_enabled", True),
+                    shared_context_pulse=bool(_agent_cfg3.get("shared_context_pulse")),
+                )
+            except Exception:
+                from hermes_cli.memory_health import MemoryHealthResult
+                _health = MemoryHealthResult()
+            return (
+                f"⚠️ Session closeout encountered an error: {e}\n\n"
+                f"{_health.summary_line()}\n\n"
+                "Memory was not reviewed. You can still run /new memory for a fresh session."
+            )
 
     async def _get_telegram_topic_capabilities(self, source: SessionSource) -> dict:
         """Read Telegram private-topic capability flags via Bot API getMe."""

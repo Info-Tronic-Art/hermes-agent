@@ -8,6 +8,7 @@ import type {
   SessionBranchResponse,
   SessionCompressResponse,
   SessionUsageResponse,
+  SlashExecResponse,
   VoiceToggleResponse
 } from '../../../gatewayTypes.js'
 import { formatVoiceRecordKey, parseVoiceRecordKey } from '../../../lib/platform.js'
@@ -498,6 +499,28 @@ export const sessionCommands: SlashCommand[] = [
       ctx.gateway
         .rpc<ConfigSetResponse>('config.set', { key: 'verbose', session_id: ctx.sid, value: arg || 'cycle' })
         .then(ctx.guarded<ConfigSetResponse>(r => r.value && ctx.transcript.sys(`verbose: ${r.value}`)))
+    }
+  },
+
+  {
+    aliases: ['closeout'],
+    help: 'end-of-session closeout — save durable takeaways',
+    name: 'eos',
+    run: (_arg, ctx, cmd) => {
+      ctx.transcript.sys('running session closeout…')
+      ctx.gateway.gw
+        .request<SlashExecResponse>('slash.exec', { command: cmd.slice(1), session_id: ctx.sid })
+        .then(r => {
+          if (ctx.stale()) {
+            return
+          }
+
+          const body = r?.output || '/eos: no output'
+          const text = r?.warning ? `warning: ${r.warning}\n${body}` : body
+
+          ctx.transcript.page(text, 'Session Closeout')
+        })
+        .catch(ctx.guardedErr)
     }
   },
 

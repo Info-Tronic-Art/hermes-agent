@@ -6905,6 +6905,8 @@ class HermesCLI:
             self._handle_fast_command(cmd_original)
         elif canonical == "compress":
             self._manual_compress(cmd_original)
+        elif canonical == "eos":
+            self._handle_eos_command()
         elif canonical == "usage":
             self._show_usage()
         elif canonical == "insights":
@@ -8080,6 +8082,94 @@ class HermesCLI:
 
             except Exception as e:
                 print(f"  ❌ Compression failed: {e}")
+
+    def _handle_eos_command(self):
+        """Handle /eos — end-of-session closeout.
+
+        Reviews the conversation for durable takeaways, saves them to
+        memory via the agent, and runs a memory health check.
+        """
+        if not self.conversation_history or len(self.conversation_history) < 2:
+            # Not enough conversation — just run health check
+            try:
+                from hermes_cli.config import load_config
+                from hermes_cli.memory_health import memory_health_check
+                cfg = load_config() or {}
+                mem_cfg = cfg.get("memory", {})
+                agent_cfg = cfg.get("agent", {})
+                health = memory_health_check(
+                    memory_enabled=mem_cfg.get("memory_enabled", True),
+                    user_profile_enabled=mem_cfg.get("user_profile_enabled", True),
+                    shared_context_pulse=bool(agent_cfg.get("shared_context_pulse")),
+                )
+            except Exception:
+                from hermes_cli.memory_health import MemoryHealthResult
+                health = MemoryHealthResult()
+            print("  📋 Session closeout complete.")
+            print("  Saved: 0 item(s) — (not enough conversation to review)")
+            print(f"  {health.summary_line()}")
+            print("  ✅ Safe to run /new memory for a fresh session.")
+            return
+
+        if not self.agent:
+            print("  (._.) No active agent — send a message first.")
+            return
+
+        eos_prompt = (
+            "[SYSTEM: End-of-session closeout]\n\n"
+            "Review this conversation and identify ONLY durable takeaways worth saving to memory. "
+            "Save each one using the memory tool (action='add', target='memory').\n\n"
+            "SAVE these categories:\n"
+            "- User preferences or corrections\n"
+            "- Stable workflow rules\n"
+            "- Environment facts (paths, configs, versions)\n"
+            "- Reusable lessons or procedures\n"
+            "- Important repo/system conventions\n\n"
+            "SKIP these categories:\n"
+            "- Full conversation transcript\n"
+            "- Temporary task progress or logs\n"
+            "- One-off status updates\n"
+            "- Bulky reports already stored elsewhere\n"
+            "- Raw data dumps\n\n"
+            "After saving, report EXACTLY in this format:\n"
+            "SAVED: <count> item(s) — <short label for each, comma-separated>\n"
+            "SKIPPED: <count> non-durable item(s) (<category summary>)\n"
+            "STATUS: clean\n\n"
+            "Be conservative — when in doubt, skip rather than save. "
+            "Do not save anything already in memory."
+        )
+
+        with self._busy_command("Running session closeout..."):
+            try:
+                result = self.agent.run_conversation(user_message=eos_prompt)
+                agent_response = result.get("final_response", "") if result else ""
+            except Exception as e:
+                agent_response = ""
+                print(f"  ⚠️ Agent review failed: {e}")
+
+        # Run memory health check
+        try:
+            from hermes_cli.config import load_config
+            from hermes_cli.memory_health import memory_health_check
+            cfg = load_config() or {}
+            mem_cfg = cfg.get("memory", {})
+            agent_cfg = cfg.get("agent", {})
+            health = memory_health_check(
+                memory_enabled=mem_cfg.get("memory_enabled", True),
+                user_profile_enabled=mem_cfg.get("user_profile_enabled", True),
+                shared_context_pulse=bool(agent_cfg.get("shared_context_pulse")),
+            )
+        except Exception:
+            from hermes_cli.memory_health import MemoryHealthResult
+            health = MemoryHealthResult()
+
+        print("  📋 Session closeout complete.")
+        if agent_response:
+            for line in agent_response.strip().splitlines():
+                print(f"  {line}")
+        health_status = "OK" if health.ok else "WARN"
+        print(f"  Memory check: {health_status} — {health.summary_line()}")
+        print("  ✅ Safe to run /new memory for a fresh session.")
 
     def _handle_debug_command(self):
         """Handle /debug — upload debug report + logs and print paste URLs."""
