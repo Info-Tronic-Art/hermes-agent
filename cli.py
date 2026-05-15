@@ -6808,18 +6808,53 @@ class HermesCLI:
         elif canonical == "new":
             parts = cmd_original.split(maxsplit=1)
             _new_arg = parts[1].strip() if len(parts) > 1 else None
-            # /new memory and /new full: start clean + schedule memory refresh
+
+            # Parse refresh scope and force flag.
             _new_refresh_scope = None
-            if _new_arg and _new_arg.lower() in ("memory", "full"):
-                _new_refresh_scope = _new_arg.lower()
+            _new_force = False
+            if _new_arg:
+                _new_arg_parts = _new_arg.lower().split()
+                if _new_arg_parts[0] in ("memory", "full"):
+                    _new_refresh_scope = _new_arg_parts[0]
+                    if len(_new_arg_parts) > 1 and _new_arg_parts[1] == "force":
+                        _new_force = True
+
+            # Memory health check (preflight)
+            try:
+                from hermes_cli.config import load_config as _load_hc_config
+                from hermes_cli.memory_health import memory_health_check
+                _hcfg = _load_hc_config() or {}
+                _mem_cfg = _hcfg.get("memory", {})
+                _agent_cfg = _hcfg.get("agent", {})
+                _health = memory_health_check(
+                    memory_enabled=_mem_cfg.get("memory_enabled", True),
+                    user_profile_enabled=_mem_cfg.get("user_profile_enabled", True),
+                    shared_context_pulse=bool(_agent_cfg.get("shared_context_pulse")),
+                )
+            except Exception:
+                from hermes_cli.memory_health import MemoryHealthResult
+                _health = MemoryHealthResult()
+
+            # For /new memory and /new full: block if health check fails
+            if _new_refresh_scope and not _health.ok and not _new_force:
+                _cprint(f"  ⚠️ Memory health check failed — session reset blocked.")
+                _cprint(f"  {_health.summary_line()}")
+                for _dl in _health.detail_lines():
+                    _cprint(_dl)
+                _cprint(f"  Fix the issue, or use /new {_new_refresh_scope} force to override.")
+            elif _new_refresh_scope:
                 self.new_session(title=None)
                 self._refresh_memory(command=f"refresh {_new_refresh_scope}")
+                _cprint(f"  {_health.summary_line()}")
                 if _new_refresh_scope == "memory":
                     _cprint("  🔄 Durable memory will refresh on next turn.")
                 else:
                     _cprint("  🔄 Full context (memory + skills) will refresh on next turn.")
             else:
                 self.new_session(title=_new_arg)
+                _cprint(f"  {_health.summary_line()}")
+                if not _health.ok:
+                    _cprint("  ⚠️ Some memory sources may be unavailable.")
         elif canonical == "resume":
             self._handle_resume_command(cmd_original)
         elif canonical == "model":

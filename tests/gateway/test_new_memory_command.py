@@ -15,6 +15,20 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+
+# Ensure memory health check returns OK for these tests (focused on
+# /new memory scheduling, not health check behaviour — see
+# test_new_memory_health_check.py for health check tests).
+@pytest.fixture(autouse=True)
+def _mock_memory_health_check():
+    from hermes_cli.memory_health import MemoryHealthResult, MemorySourceStatus
+    ok_result = MemoryHealthResult(sources=[
+        MemorySourceStatus(name="MEMORY.md", path="/m", accessible=True),
+        MemorySourceStatus(name="USER.md", path="/u", accessible=True),
+    ])
+    with patch("hermes_cli.memory_health.memory_health_check", return_value=ok_result):
+        yield
+
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import EphemeralReply, MessageEvent
 from gateway.session import SessionEntry, SessionSource, build_session_key
@@ -230,3 +244,173 @@ class TestCaseInsensitivity:
 
         notes = getattr(runner, "_pending_memory_refresh_notes", {})
         assert session_key in notes
+
+
+# ---------------------------------------------------------------------------
+# Memory safety check — plain /new (non-blocking)
+# ---------------------------------------------------------------------------
+
+class TestPlainNewIncludesMemoryCheck:
+    @pytest.mark.asyncio
+    async def test_plain_new_includes_memory_check_ok(self):
+        """Plain /new response should contain memory check status when OK."""
+        runner = _make_runner()
+
+        result = await runner._handle_reset_command(_make_event("/new"))
+
+        assert isinstance(result, EphemeralReply)
+        # The autouse fixture returns ok=True, so we expect "OK" in output
+        assert "memory check" in result.text.lower()
+        assert "ok" in result.text.lower()
+
+    @pytest.mark.asyncio
+    async def test_plain_new_includes_warning_on_failed_check(self):
+        """Plain /new with failed check still resets but shows warning."""
+        from hermes_cli.memory_health import MemoryHealthResult, MemorySourceStatus
+        fail_result = MemoryHealthResult(sources=[
+            MemorySourceStatus(name="MEMORY.md", path="/m", accessible=False, reason="file not found"),
+        ])
+        runner = _make_runner()
+
+        with patch("hermes_cli.memory_health.memory_health_check", return_value=fail_result):
+            result = await runner._handle_reset_command(_make_event("/new"))
+
+        assert isinstance(result, EphemeralReply)
+        # Should still reset (non-blocking)
+        runner.session_store.reset_session.assert_called_once()
+        # But should warn
+        assert "unavailable" in result.text.lower() or "fail" in result.text.lower()
+
+
+# ---------------------------------------------------------------------------
+# Memory safety check — /new memory blocking
+# ---------------------------------------------------------------------------
+
+class TestNewMemoryBlocksOnFailedCheck:
+    @pytest.mark.asyncio
+    async def test_new_memory_blocks_on_failed_check(self):
+        """/new memory with inaccessible source should NOT reset session."""
+        from hermes_cli.memory_health import MemoryHealthResult, MemorySourceStatus
+        fail_result = MemoryHealthResult(sources=[
+            MemorySourceStatus(name="MEMORY.md", path="/m", accessible=False, reason="file not found"),
+        ])
+        runner = _make_runner()
+
+        with patch("hermes_cli.memory_health.memory_health_check", return_value=fail_result):
+            result = await runner._handle_reset_command(_make_event("/new memory"))
+
+        assert isinstance(result, EphemeralReply)
+        # Session should NOT be reset
+        runner.session_store.reset_session.assert_not_called()
+        # Response should mention the failure and the force option
+        text_lower = result.text.lower()
+        assert "blocked" in text_lower or "not reset" in text_lower
+        assert "force" in text_lower
+
+    @pytest.mark.asyncio
+    async def test_new_memory_proceeds_when_check_ok(self):
+        """/new memory should proceed when all sources are accessible."""
+        # autouse fixture provides ok=True
+        runner = _make_runner()
+
+        result = await runner._handle_reset_command(_make_event("/new memory"))
+
+        runner.session_store.reset_session.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Memory safety check — /new full blocking
+# ---------------------------------------------------------------------------
+
+class TestNewFullBlocksOnFailedCheck:
+    @pytest.mark.asyncio
+    async def test_new_full_blocks_on_failed_check(self):
+        """/new full with inaccessible source should NOT reset session."""
+        from hermes_cli.memory_health import MemoryHealthResult, MemorySourceStatus
+        fail_result = MemoryHealthResult(sources=[
+            MemorySourceStatus(name="USER.md", path="/u", accessible=False, reason="permission denied"),
+        ])
+        runner = _make_runner()
+
+        with patch("hermes_cli.memory_health.memory_health_check", return_value=fail_result):
+            result = await runner._handle_reset_command(_make_event("/new full"))
+
+        assert isinstance(result, EphemeralReply)
+        runner.session_store.reset_session.assert_not_called()
+        text_lower = result.text.lower()
+        assert "blocked" in text_lower or "not reset" in text_lower
+        assert "force" in text_lower
+
+
+# ---------------------------------------------------------------------------
+# Memory safety check — force bypass
+# ---------------------------------------------------------------------------
+
+class TestNewMemoryForceBypassesCheck:
+    @pytest.mark.asyncio
+    async def test_new_memory_force_bypasses_check(self):
+        """/new memory force should reset even with failed health check."""
+        from hermes_cli.memory_health import MemoryHealthResult, MemorySourceStatus
+        fail_result = MemoryHealthResult(sources=[
+            MemorySourceStatus(name="MEMORY.md", path="/m", accessible=False, reason="file not found"),
+        ])
+        runner = _make_runner()
+
+        with patch("hermes_cli.memory_health.memory_health_check", return_value=fail_result):
+            result = await runner._handle_reset_command(_make_event("/new memory force"))
+
+        assert isinstance(result, EphemeralReply)
+        # Should reset despite failed check
+        runner.session_store.reset_session.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_new_memory_force_schedules_refresh(self):
+        """/new memory force should still schedule memory refresh."""
+        runner = _make_runner()
+        session_key = build_session_key(_make_source())
+
+        result = await runner._handle_reset_command(_make_event("/new memory force"))
+
+        notes = getattr(runner, "_pending_memory_refresh_notes", {})
+        assert session_key in notes
+
+
+class TestNewFullForceBypassesCheck:
+    @pytest.mark.asyncio
+    async def test_new_full_force_bypasses_check(self):
+        """/new full force should reset even with failed health check."""
+        from hermes_cli.memory_health import MemoryHealthResult, MemorySourceStatus
+        fail_result = MemoryHealthResult(sources=[
+            MemorySourceStatus(name="SHARED_STATE.md", path="/s", accessible=False, reason="file not found"),
+        ])
+        runner = _make_runner()
+
+        with patch("hermes_cli.memory_health.memory_health_check", return_value=fail_result):
+            result = await runner._handle_reset_command(_make_event("/new full force"))
+
+        assert isinstance(result, EphemeralReply)
+        runner.session_store.reset_session.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_new_full_force_schedules_refresh(self):
+        """/new full force should still schedule full context refresh."""
+        runner = _make_runner()
+        session_key = build_session_key(_make_source())
+
+        result = await runner._handle_reset_command(_make_event("/new full force"))
+
+        notes = getattr(runner, "_pending_memory_refresh_notes", {})
+        assert session_key in notes
+
+
+# ---------------------------------------------------------------------------
+# Existing /refresh-memory unchanged
+# ---------------------------------------------------------------------------
+
+class TestRefreshMemoryUnchanged:
+    @pytest.mark.asyncio
+    async def test_existing_refresh_memory_handler_exists(self):
+        """Verify _handle_refresh_memory_command still exists and is callable."""
+        from gateway.run import GatewayRunner
+        assert hasattr(GatewayRunner, "_handle_refresh_memory_command")
+        assert callable(getattr(GatewayRunner, "_handle_refresh_memory_command"))

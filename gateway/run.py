@@ -7320,8 +7320,57 @@ class GatewayRunner:
     async def _handle_reset_command(self, event: MessageEvent) -> Union[str, EphemeralReply]:
         """Handle /new or /reset command."""
         source = event.source
-        
-        # Get existing session key
+
+        # --- Parse args BEFORE reset to support blocking on health check ---
+        _raw_arg = event.get_command_args().strip()
+        _raw_arg_lower = _raw_arg.lower()
+
+        # Parse refresh scope and force flag.
+        # Supported forms: /new, /new memory, /new full,
+        #   /new memory force, /new full force
+        _refresh_scope: Optional[str] = None
+        _force: bool = False
+
+        _arg_parts = _raw_arg_lower.split()
+        if _arg_parts and _arg_parts[0] in ("memory", "full"):
+            _refresh_scope = _arg_parts[0]
+            if len(_arg_parts) > 1 and _arg_parts[1] == "force":
+                _force = True
+        elif _arg_parts and _arg_parts[0] == "force":
+            # /new force — treat as plain /new with force (no-op, but consistent)
+            _force = True
+
+        # --- Memory health check (preflight) ---
+        # Run BEFORE reset so /new memory and /new full can block.
+        try:
+            from hermes_cli.config import load_config as _load_health_config
+            from hermes_cli.memory_health import memory_health_check
+            _hcfg = _load_health_config() or {}
+            _mem_cfg = _hcfg.get("memory", {})
+            _agent_cfg = _hcfg.get("agent", {})
+            _health = memory_health_check(
+                memory_enabled=_mem_cfg.get("memory_enabled", True),
+                user_profile_enabled=_mem_cfg.get("user_profile_enabled", True),
+                shared_context_pulse=bool(_agent_cfg.get("shared_context_pulse")),
+            )
+        except Exception:
+            # If the health check itself errors, treat as OK to avoid
+            # blocking session resets due to infrastructure issues.
+            from hermes_cli.memory_health import MemoryHealthResult
+            _health = MemoryHealthResult()
+
+        # For /new memory and /new full: block if health check fails
+        # (unless force is used).
+        if _refresh_scope and not _health.ok and not _force:
+            _detail = "\n".join(_health.detail_lines())
+            return EphemeralReply(
+                f"⚠️ Memory health check failed — session reset blocked.\n"
+                f"{_health.summary_line()}\n{_detail}\n\n"
+                f"Cannot safely reset with memory refresh when sources are inaccessible.\n"
+                f"Fix the issue, or use `/new {_refresh_scope} force` to override."
+            )
+
+        # --- Proceed with session reset ---
         session_key = self._session_key_for_source(source)
         self._invalidate_session_run_generation(session_key, reason="session_reset")
 
@@ -7411,14 +7460,10 @@ class GatewayRunner:
             new_entry = self.session_store.get_or_create_session(source, force_new=True)
             header = self._telegram_topic_new_header(source) or "✨ New session started!"
 
-        # Check for /new memory or /new full — schedule durable memory
-        # refresh on the next turn using the same one-shot note queue that
-        # /refresh-memory uses.  These keywords are consumed here so they
-        # are NOT treated as a session title below.
-        _raw_arg = event.get_command_args().strip()
-        _refresh_scope: Optional[str] = None
-        if _raw_arg.lower() in ("memory", "full"):
-            _refresh_scope = _raw_arg.lower()
+        # Schedule durable memory refresh for /new memory or /new full.
+        # These keywords are consumed here so they are NOT treated as a
+        # session title below.
+        if _refresh_scope:
             # Build a thin event whose text looks like "/refresh <scope>"
             # so _handle_refresh_memory_command parses the scope correctly.
             from types import SimpleNamespace as _NS
@@ -7430,7 +7475,8 @@ class GatewayRunner:
                 logger.warning("Memory refresh scheduling failed after /new %s", _refresh_scope, exc_info=True)
 
         # Set session title if provided with /new <title>
-        _title_arg = _raw_arg if _refresh_scope is None else ""
+        # Exclude refresh scope and force from title consideration.
+        _title_arg = _raw_arg if _refresh_scope is None and not _force else ""
         _title_note = ""
         if _title_arg and self._session_db and new_entry:
             from hermes_state import SessionDB
@@ -7472,12 +7518,17 @@ class GatewayRunner:
         except Exception:
             pass
 
-        # Append memory-refresh notice when /new memory or /new full was used
+        # Build memory health + refresh notice for the response.
+        _health_note = f"\n{_health.summary_line()}"
         _refresh_note = ""
         if _refresh_scope == "memory":
             _refresh_note = "\n🔄 Durable memory will refresh on next turn."
         elif _refresh_scope == "full":
             _refresh_note = "\n🔄 Full context (memory + skills) will refresh on next turn."
+
+        # For plain /new with failed health check: add warning
+        if not _refresh_scope and not _health.ok:
+            _health_note += "\n⚠️ Some memory sources may be unavailable."
 
         # Append a random tip to the reset message
         try:
@@ -7487,8 +7538,8 @@ class GatewayRunner:
             _tip_line = ""
 
         if session_info:
-            return EphemeralReply(f"{header}{_refresh_note}\n\n{session_info}{_tip_line}")
-        return EphemeralReply(f"{header}{_refresh_note}{_tip_line}")
+            return EphemeralReply(f"{header}{_health_note}{_refresh_note}\n\n{session_info}{_tip_line}")
+        return EphemeralReply(f"{header}{_health_note}{_refresh_note}{_tip_line}")
 
     async def _handle_profile_command(self, event: MessageEvent) -> str:
         """Handle /profile — show active profile name and home directory."""

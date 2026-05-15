@@ -355,4 +355,4 @@ class TestNewInHelp:
         lines = gateway_help_lines()
         new_line = next((line for line in lines if line.startswith("`/new ")), None)
         assert new_line is not None
-        assert "[name|memory|full]" in new_line
+        assert "[name|memory|full|memory force|full force]" in new_line

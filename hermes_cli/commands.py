@@ -63,9 +63,9 @@ class CommandDef:
 
 COMMAND_REGISTRY: list[CommandDef] = [
     # Session
-    CommandDef("new", "Start a new session (memory/full: also refresh durable memory on next turn)",
-               "Session", aliases=("reset",), args_hint="[name|memory|full]",
-               subcommands=("memory", "full")),
+    CommandDef("new", "Start a new session (memory/full: refresh durable memory; blocks if sources inaccessible, use force to override)",
+               "Session", aliases=("reset",), args_hint="[name|memory|full|memory force|full force]",
+               subcommands=("memory", "full", "memory force", "full force")),
     CommandDef("topic", "Enable or inspect Telegram DM topic sessions", "Session",
                gateway_only=True, args_hint="[off|help|session-id]"),
     CommandDef("clear", "Clear screen and start a new session", "Session",
